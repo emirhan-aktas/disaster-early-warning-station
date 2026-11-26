@@ -1,0 +1,415 @@
+// =============================================================
+//  AFET ERKEN UYARI ISTASYONU — Asama 3: Durum makinesi
+//  Kart: Arduino Uno R3
+//  Amac: Istasyon artik sensorlere bakip KENDI karar verir.
+//        NORMAL -> HAREKET -> UYARI -> GAZ ALARMI -> ALEV ALARMI
+//        (oncelik sirasiyla; ustteki her zaman alttakini ezer)
+//
+//  Esikler Asama 1 olcumlerinden (docs/olcum-notlari.md):
+//    MQ-2 temiz hava ~68, nefes +40, cakmak cakma tepe 353,
+//    dogrudan gaz tepe 755.  Alev: yok ~1010, var ~37.
+//
+//  Baglantilar Asama 2 ile ayni:
+//    MQ-2 A0 | Alev A1 | PIR D2 | DHT11 D4 | LCD A4/A5
+//    RGB D5/D6/D9 | Pasif buzzer D10 (220 ohm)
+//
+//  Serial (9600) komutlari:
+//    s = sustur   b = esik/taban bilgisi   r = yeniden kalibre   ? = yardim
+// =============================================================
+#include <DHT.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// ---------- Pinler ----------
+const uint8_t PIN_MQ2   = A0;
+const uint8_t PIN_FLAME = A1;
+const uint8_t PIN_PIR   = 2;
+const uint8_t PIN_DHT   = 4;
+const uint8_t PIN_R     = 5;
+const uint8_t PIN_G     = 6;
+const uint8_t PIN_B     = 9;
+const uint8_t PIN_BUZ   = 10;
+
+const bool RGB_ORTAK_ANOT = false;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+DHT dht(PIN_DHT, DHT11);
+
+// ---------- Esikler (Asama 1 olcumlerinden) ----------
+// Gaz: "fark" = filtrelenmis MQ-2 - taban (baseline)
+const int GAZ_UYARI_ON   = 100;  // nefes (+40) bunu gecemez
+const int GAZ_UYARI_OFF  = 60;   // histerezis: 60'in altina inince uyari biter
+const int GAZ_ALARM_ON   = 250;  // cakmak cakma tepesi (+285) ancak ~1 sn gecer
+const int GAZ_ALARM_OFF  = 180;
+const unsigned long GAZ_ONAY_MS = 2000;  // esik 2 sn kesintisiz asilmali
+
+// Alev: sensor dijital gibi davraniyor (1010 / 37)
+const int FLAME_ESIK = 500;
+const unsigned long ALEV_ONAY_MS  = 300;   // 0.3 sn gorulmeli
+const unsigned long ALEV_BIRAK_MS = 3000;  // 3 sn gorunmezse biter
+
+// Sicaklik: yangin oncesi isinma
+const float SICAK_UYARI_C = 45.0;
+
+// Alarm en az bu kadar surer (yanip sonmeyi onler)
+const unsigned long MIN_ALARM_MS = 5000;
+const unsigned long HAREKET_MS   = 1500;
+
+// ---------- Zamanlama ----------
+const unsigned long MQ2_WARMUP     = 120000UL;  // 2 dk isinma
+const unsigned long KALIBRE_MS     = 60000UL;   // 1 dk taban olcumu
+const unsigned long ORNEK_MS       = 100;
+const unsigned long DHT_INTERVAL   = 2000;
+const unsigned long LCD_INTERVAL   = 500;
+const unsigned long PAGE_INTERVAL  = 3000;
+const unsigned long SERIAL_INTERVAL= 2000;
+const unsigned long TABAN_TAKIP_MS = 1000;
+
+// ---------- Durum ----------
+// Siralama = oncelik (buyuk olan kazanir)
+enum Mod { M_NORMAL, M_HAREKET, M_UYARI, M_GAZ, M_ALEV };
+Mod mod = M_NORMAL;
+unsigned long modBaslangic = 0;
+bool sessiz = false;
+
+enum Faz { F_ISINMA, F_KALIBRE, F_HAZIR };
+Faz faz = F_ISINMA;
+unsigned long kalibreBaslangic = 0;
+long kalibreToplam = 0;
+unsigned int kalibreSayac = 0;
+
+float mq2f = 0;        // filtrelenmis MQ-2
+float taban = 0;       // temiz hava tabani
+int alev = 1023;
+bool pir = false, sonPir = false;
+float sicaklik = NAN, nem = NAN;
+
+uint8_t gazSeviye = 0;              // 0 yok, 1 uyari, 2 alarm
+unsigned long gazUyariT = 0, gazAlarmT = 0;
+bool alevVar = false;
+unsigned long alevGorulduT = 0, alevSonGorulduT = 0;
+unsigned long hareketT = 0;
+bool hareketAktif = false;
+
+unsigned long sonOrnek = 0, sonDht = 0, sonLcd = 0, sonSayfa = 0;
+unsigned long sonSerial = 0, sonTabanTakip = 0;
+uint8_t sayfa = 0;
+
+void esikBilgisi();   // asagida tanimli
+
+// ---------- Yardimcilar ----------
+const char* modAdi(Mod m) {
+  switch (m) {
+    case M_NORMAL:  return "NORMAL";
+    case M_HAREKET: return "HAREKET";
+    case M_UYARI:   return "UYARI";
+    case M_GAZ:     return "!! GAZ ALARMI !!";
+    case M_ALEV:    return "!! ALEV ALARMI !";
+  }
+  return "?";
+}
+
+const char* kisaAd(Mod m) {
+  switch (m) {
+    case M_NORMAL:  return "NORMAL";
+    case M_HAREKET: return "HAREKET";
+    case M_UYARI:   return "UYARI";
+    case M_GAZ:     return "GAZ";
+    case M_ALEV:    return "ALEV";
+  }
+  return "?";
+}
+
+void rgb(uint8_t r, uint8_t g, uint8_t b) {
+  if (RGB_ORTAK_ANOT) { r = 255 - r; g = 255 - g; b = 255 - b; }
+  analogWrite(PIN_R, r);
+  analogWrite(PIN_G, g);
+  analogWrite(PIN_B, b);
+}
+
+void buzzer(unsigned int f) {
+  static unsigned int aktif = 0;
+  if (f == aktif) return;
+  aktif = f;
+  if (f == 0) noTone(PIN_BUZ);
+  else tone(PIN_BUZ, f);
+}
+
+void setMod(Mod m) {
+  mod = m;
+  modBaslangic = millis();
+  sessiz = false;                // yeni durum = yeni uyari, ses geri gelir
+  Serial.print(F(">> Mod: "));
+  Serial.println(modAdi(m));
+}
+
+void lcdSatir(uint8_t satir, const char* metin) {
+  char buf[17];
+  snprintf(buf, sizeof(buf), "%-16s", metin);
+  lcd.setCursor(0, satir);
+  lcd.print(buf);
+}
+
+bool sicakYuksek() {
+  return !isnan(sicaklik) && sicaklik >= SICAK_UYARI_C;
+}
+
+// ---------- Cikis desenleri (Asama 2 ile ayni dil) ----------
+void cikislariGuncelle() {
+  unsigned long t = millis() - modBaslangic;
+  switch (mod) {
+    case M_NORMAL:
+      if (faz == F_HAZIR) rgb(0, 40, 0);            // soluk yesil
+      else rgb(0, 0, ((millis() / 1000) % 2) ? 30 : 0);  // isinma/kalibre: soluk mavi nabiz
+      buzzer(0);
+      break;
+    case M_HAREKET:
+      rgb(0, 0, 255);
+      buzzer((!sessiz && t < 150) ? 2000 : 0);
+      break;
+    case M_UYARI:
+      rgb(200, 80, 0);
+      buzzer((!sessiz && (t % 5000) < 120) ? 1500 : 0);
+      break;
+    case M_GAZ: {
+      bool acik = (t % 400) < 200;
+      rgb(acik ? 255 : 0, 0, 0);
+      buzzer((!sessiz && acik) ? 1000 : 0);
+      break;
+    }
+    case M_ALEV: {
+      bool f2 = (t % 200) < 100;
+      rgb(f2 ? 255 : 0, 0, f2 ? 0 : 255);
+      unsigned int f = 600 + ((t % 1000) / 50) * 50;
+      buzzer(sessiz ? 0 : f);
+      break;
+    }
+  }
+}
+
+// ---------- Sensor okuma ----------
+void sensorleriOku(unsigned long now) {
+  if (now - sonOrnek >= ORNEK_MS) {
+    sonOrnek = now;
+    int ham = analogRead(PIN_MQ2);
+    mq2f = (mq2f == 0) ? ham : mq2f * 0.7 + ham * 0.3;   // gurultu filtresi
+    alev = analogRead(PIN_FLAME);
+  }
+
+  pir = digitalRead(PIN_PIR);
+  if (pir && !sonPir) { hareketT = now; hareketAktif = true; }
+  sonPir = pir;
+  if (hareketAktif && now - hareketT >= HAREKET_MS) hareketAktif = false;
+
+  if (now - sonDht >= DHT_INTERVAL) {
+    sonDht = now;
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) { sicaklik = t; nem = h; }
+  }
+}
+
+// ---------- Isinma -> kalibrasyon -> hazir ----------
+void fazGuncelle(unsigned long now) {
+  if (faz == F_ISINMA && now >= MQ2_WARMUP) {
+    faz = F_KALIBRE;
+    kalibreBaslangic = now;
+    kalibreToplam = 0;
+    kalibreSayac = 0;
+    Serial.println(F(">> Isinma bitti, 60 sn taban olcumu basladi. Sensorun yaninda gaz/nefes olmasin."));
+  }
+  if (faz == F_KALIBRE) {
+    static unsigned long sonKal = 0;
+    if (now - sonKal >= 250) {
+      sonKal = now;
+      kalibreToplam += (long)mq2f;
+      kalibreSayac++;
+    }
+    if (now - kalibreBaslangic >= KALIBRE_MS && kalibreSayac > 0) {
+      taban = (float)kalibreToplam / kalibreSayac;
+      faz = F_HAZIR;
+      Serial.print(F(">> Kalibrasyon tamam. Taban = "));
+      Serial.println(taban, 1);
+      esikBilgisi();
+    }
+  }
+}
+
+// ---------- Karar mantigi ----------
+void gazDegerlendir(unsigned long now) {
+  if (faz != F_HAZIR) { gazSeviye = 0; return; }
+  int fark = (int)(mq2f - taban);
+
+  // Yukari gecis: esik GAZ_ONAY_MS boyunca kesintisiz asilmali
+  if (fark > GAZ_ALARM_ON) { if (!gazAlarmT) gazAlarmT = now; } else gazAlarmT = 0;
+  if (fark > GAZ_UYARI_ON) { if (!gazUyariT) gazUyariT = now; } else gazUyariT = 0;
+
+  if (gazAlarmT && now - gazAlarmT >= GAZ_ONAY_MS) gazSeviye = 2;
+  else if (gazSeviye < 1 && gazUyariT && now - gazUyariT >= GAZ_ONAY_MS) gazSeviye = 1;
+
+  // Asagi gecis: histerezis (daha dusuk esikle cikilir)
+  if (gazSeviye == 2 && fark < GAZ_ALARM_OFF) gazSeviye = 1;
+  if (gazSeviye == 1 && fark < GAZ_UYARI_OFF) gazSeviye = 0;
+
+  // Taban yavas takip: sadece temiz havada (oda sicakligi/nem kaymasi icin)
+  if (gazSeviye == 0 && fark < 40 && now - sonTabanTakip >= TABAN_TAKIP_MS) {
+    sonTabanTakip = now;
+    taban += (mq2f - taban) * 0.01;
+  }
+}
+
+void alevDegerlendir(unsigned long now) {
+  bool goruyor = alev < FLAME_ESIK;
+  if (goruyor) {
+    if (!alevGorulduT) alevGorulduT = now;
+    alevSonGorulduT = now;
+    if (now - alevGorulduT >= ALEV_ONAY_MS) alevVar = true;
+  } else {
+    alevGorulduT = 0;
+    if (alevVar && now - alevSonGorulduT >= ALEV_BIRAK_MS) alevVar = false;
+  }
+}
+
+void modSec(unsigned long now) {
+  Mod hedef = M_NORMAL;
+  if (hareketAktif)                     hedef = M_HAREKET;
+  if (gazSeviye == 1 || sicakYuksek())  hedef = M_UYARI;
+  if (gazSeviye == 2)                   hedef = M_GAZ;
+  if (alevVar)                          hedef = M_ALEV;
+
+  if (hedef == mod) return;
+
+  // Alarmdan daha dusuk bir duruma inerken en az MIN_ALARM_MS bekle
+  bool alarmdayiz = (mod == M_GAZ || mod == M_ALEV);
+  if (hedef < mod && alarmdayiz && now - modBaslangic < MIN_ALARM_MS) return;
+
+  setMod(hedef);
+}
+
+// ---------- LCD ----------
+void lcdGuncelle(unsigned long now) {
+  char s1[17], s2[17];
+
+  if (sayfa == 0) {
+    int fark = (faz == F_HAZIR) ? (int)(mq2f - taban) : 0;
+    snprintf(s1, sizeof(s1), "G:%4d%+4d A:%s", (int)mq2f, fark, alev < FLAME_ESIK ? "VAR" : "-");
+  } else {
+    char t[6];
+    if (isnan(sicaklik)) strcpy(t, "--.-");
+    else dtostrf(sicaklik, 4, 1, t);
+    snprintf(s1, sizeof(s1), "%sC %%%-3d PIR:%s", t, isnan(nem) ? 0 : (int)nem, pir ? "V" : "-");
+  }
+
+  if (mod == M_NORMAL && faz == F_ISINMA) {
+    snprintf(s2, sizeof(s2), "Isiniyor %3lus", (MQ2_WARMUP - now) / 1000);
+  } else if (mod == M_NORMAL && faz == F_KALIBRE) {
+    snprintf(s2, sizeof(s2), "Kalibre %3lus", (KALIBRE_MS - (now - kalibreBaslangic)) / 1000);
+  } else if (sessiz && mod != M_NORMAL) {
+    snprintf(s2, sizeof(s2), "%s SUSTURULDU", kisaAd(mod));
+  } else if (mod == M_UYARI) {
+    snprintf(s2, sizeof(s2), "UYARI: %s", gazSeviye == 1 ? "GAZ" : "SICAKLIK");
+  } else {
+    snprintf(s2, sizeof(s2), "%s", modAdi(mod));
+  }
+
+  lcdSatir(0, s1);
+  lcdSatir(1, s2);
+}
+
+// ---------- Serial ----------
+void esikBilgisi() {
+  Serial.print(F("Taban: "));        Serial.println(taban, 1);
+  Serial.print(F("Gaz UYARI: >"));   Serial.print(taban + GAZ_UYARI_ON, 0);
+  Serial.print(F("  (biter <"));     Serial.print(taban + GAZ_UYARI_OFF, 0); Serial.println(')');
+  Serial.print(F("Gaz ALARM: >"));   Serial.print(taban + GAZ_ALARM_ON, 0);
+  Serial.print(F("  (biter <"));     Serial.print(taban + GAZ_ALARM_OFF, 0); Serial.println(')');
+  Serial.print(F("Onay suresi: "));  Serial.print(GAZ_ONAY_MS / 1000); Serial.println(F(" sn"));
+  Serial.print(F("Alev esigi: <"));  Serial.println(FLAME_ESIK);
+  Serial.print(F("Sicaklik UYARI: >=")); Serial.println(SICAK_UYARI_C, 1);
+}
+
+void yardim() {
+  Serial.println(F("Komutlar: s=sustur  b=esik/taban  r=yeniden kalibre  ?=yardim"));
+}
+
+void komutOku(unsigned long now) {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 's':
+        if (mod != M_NORMAL) { sessiz = true; buzzer(0); Serial.println(F(">> Susturuldu (isik devam)")); }
+        break;
+      case 'b':
+        if (faz == F_HAZIR) esikBilgisi();
+        else Serial.println(F(">> Taban henuz olculmedi"));
+        break;
+      case 'r':
+        if (faz != F_ISINMA) {
+          faz = F_KALIBRE; kalibreBaslangic = now; kalibreToplam = 0; kalibreSayac = 0;
+          gazSeviye = 0; gazUyariT = gazAlarmT = 0;
+          Serial.println(F(">> Yeniden kalibrasyon: 60 sn"));
+        }
+        break;
+      case '?': yardim(); break;
+      default: break;
+    }
+  }
+}
+
+void durumYaz() {
+  Serial.print(F("Gaz:"));     Serial.print((int)mq2f);
+  if (faz == F_HAZIR) {
+    Serial.print(F(" (taban ")); Serial.print((int)taban);
+    Serial.print(F(", fark "));  Serial.print((int)(mq2f - taban)); Serial.print(')');
+  }
+  Serial.print(F(" Alev:"));   Serial.print(alev);
+  Serial.print(F(" PIR:"));    Serial.print(pir ? "VAR" : "-");
+  Serial.print(F(" "));        Serial.print(sicaklik, 1);
+  Serial.print(F("C %"));      Serial.print(nem, 0);
+  Serial.print(F(" Mod:"));    Serial.println(modAdi(mod));
+}
+
+// ---------- Acilis ----------
+void selfTest() {
+  lcdSatir(0, "AFET ISTASYONU");
+  lcdSatir(1, "Self-test...");
+  rgb(255, 0, 0);   tone(PIN_BUZ, 1000); delay(300);
+  rgb(0, 255, 0);   tone(PIN_BUZ, 1500); delay(300);
+  rgb(0, 0, 255);   tone(PIN_BUZ, 2000); delay(300);
+  rgb(0, 0, 0);     noTone(PIN_BUZ);     delay(300);
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_R, OUTPUT);
+  pinMode(PIN_G, OUTPUT);
+  pinMode(PIN_B, OUTPUT);
+  pinMode(PIN_BUZ, OUTPUT);
+
+  lcd.init();
+  lcd.backlight();
+  dht.begin();
+
+  Serial.println(F("=== Afet istasyonu - Asama 3: durum makinesi ==="));
+  selfTest();
+  yardim();
+  Serial.println(F("Alev ve PIR hemen aktif; gaz 2 dk isinma + 1 dk kalibrasyon sonra aktif."));
+  setMod(M_NORMAL);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  sensorleriOku(now);
+  fazGuncelle(now);
+  gazDegerlendir(now);
+  alevDegerlendir(now);
+  komutOku(now);
+  modSec(now);
+  cikislariGuncelle();
+
+  if (now - sonSayfa >= PAGE_INTERVAL) { sonSayfa = now; sayfa ^= 1; }
+  if (now - sonLcd >= LCD_INTERVAL)    { sonLcd = now; lcdGuncelle(now); }
+  if (now - sonSerial >= SERIAL_INTERVAL) { sonSerial = now; durumYaz(); }
+}
